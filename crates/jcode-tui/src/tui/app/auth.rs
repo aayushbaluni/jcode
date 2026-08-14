@@ -2534,7 +2534,7 @@ impl App {
                         Some(value) => value,
                         None => {
                             self.push_display_message(DisplayMessage::error(
-                                "OpenAI-compatible API base must be https://..., or http:// on a loopback/private host. For an internal host reachable only by name, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS."
+                                "OpenAI-compatible API base must be https://..., or http:// for a private endpoint. http:// is accepted for localhost, a private/loopback IP such as http://192.168.1.25:8000/v1, and .local/.loc names. For any other internal hostname, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS."
                                     .to_string(),
                             ));
                             self.pending_login =
@@ -3488,7 +3488,7 @@ fn save_tui_openai_compatible_api_base(
     let trimmed = api_base.trim();
     if !trimmed.is_empty() {
         let normalized = crate::provider_catalog::normalize_api_base(trimmed).ok_or_else(|| {
-            anyhow::anyhow!("OpenAI-compatible API base must be https://..., or http:// on a loopback/private host. For an internal host reachable only by name, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS.")
+            anyhow::anyhow!("OpenAI-compatible API base must be https://..., or http:// for a private endpoint. http:// is accepted for localhost, a private/loopback IP such as http://192.168.1.25:8000/v1, and .local/.loc names. For any other internal hostname, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS.")
         })?;
         crate::provider_catalog::save_env_value_to_env_file(
             "JCODE_OPENAI_COMPAT_API_BASE",

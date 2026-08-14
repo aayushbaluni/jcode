@@ -328,7 +328,10 @@ fn allows_insecure_http_host(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost" || host_lower.ends_with(".local") {
+    // `.local` is mDNS; `.loc` is a widely used private-network convention
+    // and is not a delegated public TLD, so neither can resolve on the
+    // public internet (issue #938).
+    if host_lower == "localhost" || host_lower.ends_with(".local") || host_lower.ends_with(".loc") {
         return true;
     }
 
@@ -421,6 +424,31 @@ mod tests {
             normalize_api_base("http://[fd00::1]:8080/v1").as_deref(),
             Some("http://[fd00::1]:8080/v1")
         );
+    }
+
+    #[test]
+    fn private_network_tlds_are_accepted_over_plain_http() {
+        // `.local` is mDNS and `.loc` is a common private-network
+        // convention; neither is a delegated public TLD (issue #938).
+        for url in [
+            "http://hsv.local:11434/v1",
+            "http://ai.loc:8000/v1",
+            "http://AI.LOC:8000/v1",
+        ] {
+            assert!(normalize_api_base(url).is_some(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_private_tld_must_be_a_suffix_not_a_substring() {
+        // `.loc` must not admit a public host that merely contains it.
+        for url in [
+            "http://loc.example.com/v1",
+            "http://myloc/v1",
+            "http://local.example.com/v1",
+        ] {
+            assert_eq!(normalize_api_base(url), None, "{url}");
+        }
     }
 
     #[test]

@@ -833,7 +833,7 @@ fn save_openai_compat_setting(app: &mut App, setting: OpenAiCompatSetting, value
                     Some(value) => Some(value),
                     None => {
                         app.push_display_message(DisplayMessage::error(
-                            "OpenAI-compatible API base must be https://..., or http:// on a loopback/private host. For an internal host reachable only by name, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS."
+                            "OpenAI-compatible API base must be https://..., or http:// for a private endpoint. http:// is accepted for localhost, a private/loopback IP such as http://192.168.1.25:8000/v1, and .local/.loc names. For any other internal hostname, allowlist it via JCODE_ALLOW_INSECURE_HTTP_HOSTS."
                                 .to_string(),
                         ));
                         return;
