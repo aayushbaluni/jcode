@@ -488,3 +488,54 @@ fn wrapper_value_flags_and_unbounded_globs_remain_guarded() {
         );
     }
 }
+
+#[test]
+fn issue_932_stderr_redirect_does_not_invent_delete_targets() {
+    // `2` is the file descriptor and `/dev/null` is the destination. Neither
+    // is an operand of `rm`, so neither may be classified as a delete target.
+    let assessment = assess("rm -rf build 2>/dev/null", &ctx());
+    assert!(assessment.level <= RiskLevel::Low, "{assessment:#?}");
+    for finding in &assessment.findings {
+        let target = finding.target.clone().unwrap_or_default();
+        assert!(!target.ends_with("/2"), "{finding:#?}");
+        assert_ne!(target, "/dev/null", "{finding:#?}");
+    }
+}
+
+#[test]
+fn issue_932_redirect_forms_do_not_change_the_verdict() {
+    let baseline = level("rm -rf build");
+    for command in [
+        "rm -rf build 2>/dev/null",
+        "rm -rf build 2>&1",
+        "rm -rf build &>/dev/null",
+        "rm -rf build >out.log 2>&1",
+        "rm -rf build < /dev/null",
+    ] {
+        assert_eq!(level(command), baseline, "{command:?}");
+    }
+}
+
+#[test]
+fn issue_932_redirect_destination_is_still_checked_for_truncation() {
+    // Excluding redirect words from *operands* must not stop the truncating
+    // destination from being classified in its own right.
+    assert_eq!(level("echo x > /etc/passwd"), RiskLevel::Catastrophic);
+}
+
+#[test]
+fn issue_922_heredoc_body_is_not_classified_as_a_command() {
+    let command = "cat > /tmp/repro.sh <<'EOF'\n#!/bin/bash\nrm -rf \"$SOME_VAR\"\nEOF\necho wrote";
+    assert_eq!(
+        level(command),
+        RiskLevel::Safe,
+        "{:#?}",
+        assess(command, &ctx())
+    );
+}
+
+#[test]
+fn issue_922_a_real_rm_after_a_heredoc_is_still_caught() {
+    let command = "cat <<'EOF' > /tmp/x\nharmless\nEOF\nrm -rf ~";
+    assert_eq!(level(command), RiskLevel::Catastrophic);
+}

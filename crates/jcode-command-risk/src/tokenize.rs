@@ -14,6 +14,10 @@ pub struct Token {
     pub receives_pipe: bool,
     /// True for `>` / `>|` redirect destinations, which are truncated on open.
     pub is_truncating_redirect_target: bool,
+    /// True for any redirect destination (`>`, `>>`, `<`). These are never
+    /// operands of the command, so a destructive verb must not treat them as
+    /// deletion targets (#932).
+    pub is_redirect_target: bool,
     /// True for control operators like `&&`, which are never path targets.
     pub is_operator: bool,
 }
@@ -24,6 +28,7 @@ impl Token {
             text: text.into(),
             receives_pipe: false,
             is_truncating_redirect_target: false,
+            is_redirect_target: false,
             is_operator: false,
         }
     }
@@ -98,6 +103,8 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     let mut has_content = false;
     let mut chars = command.chars().peekable();
     let mut pending_redirect = false;
+    let mut pending_redirect_target = false;
+    let mut pending_fd_dup = false;
 
     macro_rules! flush {
         () => {
@@ -105,13 +112,34 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 let mut token = Token::word(std::mem::take(&mut current));
                 #[allow(unused_assignments)]
                 {
+                    if pending_redirect_target {
+                        token.is_redirect_target = true;
+                        pending_redirect_target = false;
+                    }
                     if pending_redirect {
                         token.is_truncating_redirect_target = true;
                         pending_redirect = false;
                     }
                     has_content = false;
                 }
-                tokens.push(token);
+                // `2>&1` duplicates a file descriptor; `1` is not a file.
+                #[allow(unused_assignments)]
+                if pending_fd_dup {
+                    pending_fd_dup = false;
+                } else {
+                    tokens.push(token);
+                }
+            }
+        };
+    }
+
+    // A word consisting only of digits immediately before a redirect operator
+    // is the file descriptor, not an operand (`rm x 2>/dev/null`).
+    macro_rules! drop_fd_prefix {
+        () => {
+            if has_content && !current.is_empty() && current.chars().all(|c| c.is_ascii_digit()) {
+                current.clear();
+                has_content = false;
             }
         };
     }
@@ -158,6 +186,19 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 tokens.push(op);
             }
             '&' | '|' => {
+                // `&>file` and `&>>file` are redirects, not the `&` operator.
+                if c == '&' && chars.peek() == Some(&'>') {
+                    drop_fd_prefix!();
+                    flush!();
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                    } else {
+                        pending_redirect = true;
+                    }
+                    pending_redirect_target = true;
+                    continue;
+                }
                 flush!();
                 let mut text = c.to_string();
                 if chars.peek() == Some(&c) {
@@ -175,6 +216,7 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 tokens.push(op);
             }
             '>' => {
+                drop_fd_prefix!();
                 flush!();
                 // `>>` appends and does not truncate, so it is far less
                 // destructive; only a single `>` clobbers.
@@ -186,8 +228,38 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     }
                     pending_redirect = true;
                 }
+                pending_redirect_target = true;
+                // `>&1` / `2>&1` duplicate a descriptor rather than open a file.
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    pending_redirect = false;
+                    pending_redirect_target = false;
+                    pending_fd_dup = true;
+                }
             }
-            '<' => flush!(),
+            '<' => {
+                drop_fd_prefix!();
+                flush!();
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                    // `<<<` is a here-string: one inert data word follows.
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        skip_word(&mut chars);
+                        continue;
+                    }
+                    skip_heredoc(&mut chars);
+                    // The heredoc consumed the newline that ended this command,
+                    // so re-emit one. Otherwise the next command is merged into
+                    // this segment and never classified on its own.
+                    let mut op = Token::word("\n");
+                    op.is_operator = true;
+                    tokens.push(op);
+                    continue;
+                }
+                // `<file` is an input source, never a deletion target.
+                pending_redirect_target = true;
+            }
             _ => {
                 has_content = true;
                 current.push(c);
@@ -197,6 +269,70 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     flush!();
 
     tokens
+}
+
+/// Consume leading blanks and one shell word, discarding it.
+fn skip_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while matches!(chars.peek(), Some(' ') | Some('\t')) {
+        chars.next();
+    }
+    while let Some(&c) = chars.peek() {
+        if matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&') {
+            break;
+        }
+        chars.next();
+    }
+}
+
+/// Consume a heredoc: its delimiter and its entire body.
+///
+/// A heredoc body is data written to a file descriptor, never commands that
+/// execute, so classifying its text produces pure false positives (#922).
+fn skip_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while matches!(chars.peek(), Some(' ') | Some('\t') | Some('-')) {
+        chars.next();
+    }
+    // Read the delimiter, stripping the quoting that only controls expansion.
+    let mut delimiter = String::new();
+    while let Some(&c) = chars.peek() {
+        if matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '>' | '<') {
+            break;
+        }
+        chars.next();
+        if matches!(c, '\'' | '"' | '\\') {
+            continue;
+        }
+        delimiter.push(c);
+    }
+    if delimiter.is_empty() {
+        return;
+    }
+    // Skip the remainder of the current line, then the body up to the
+    // terminator line. An unterminated heredoc consumes the rest of the input,
+    // which matches how a shell reads it.
+    for c in chars.by_ref() {
+        if c == '\n' {
+            break;
+        }
+    }
+    let mut line = String::new();
+    loop {
+        match chars.next() {
+            Some('\n') | None => {
+                if line.trim() == delimiter {
+                    return;
+                }
+                if chars.peek().is_none() && line.is_empty() {
+                    return;
+                }
+                line.clear();
+                if chars.peek().is_none() {
+                    return;
+                }
+            }
+            Some(c) => line.push(c),
+        }
+    }
 }
 
 #[cfg(test)]

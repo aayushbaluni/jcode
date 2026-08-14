@@ -95,6 +95,93 @@ fn tokenizing_is_total_and_never_panics() {
 }
 
 #[test]
+fn stderr_redirect_is_not_parsed_as_operands() {
+    // #932: `2` is the file descriptor and `/dev/null` is the destination.
+    // Neither may be treated as an operand of `rm`.
+    fn operands(command: &str) -> Vec<String> {
+        tokenize(command)
+            .into_iter()
+            .filter(|t| !t.is_redirect_target)
+            .map(|t| t.text)
+            .collect()
+    }
+    for command in [
+        "rm -rf build 2>/dev/null",
+        "rm -rf build 2>&1",
+        "rm -rf build &>/dev/null",
+        "rm -rf build >out.log",
+    ] {
+        assert_eq!(operands(command), vec!["rm", "-rf", "build"], "{command}");
+    }
+}
+
+#[test]
+fn redirect_destinations_are_flagged_as_redirect_targets() {
+    let tokens = tokenize("echo x > important.conf");
+    let target = tokens.iter().find(|t| t.text == "important.conf").unwrap();
+    assert!(target.is_redirect_target);
+    assert!(target.is_truncating_redirect_target);
+
+    let appended = tokenize("echo x >> log.txt");
+    let target = appended.iter().find(|t| t.text == "log.txt").unwrap();
+    assert!(target.is_redirect_target);
+    assert!(!target.is_truncating_redirect_target);
+}
+
+#[test]
+fn input_redirect_source_is_not_an_operand_target() {
+    let tokens = tokenize("sort < input.txt");
+    let target = tokens.iter().find(|t| t.text == "input.txt").unwrap();
+    assert!(target.is_redirect_target);
+    assert!(!target.is_truncating_redirect_target);
+}
+
+#[test]
+fn quoted_heredoc_body_is_inert_data_not_commands() {
+    // #922: the body of a heredoc is written to a file, never executed.
+    let command = "cat > /tmp/repro.sh <<'EOF'\n#!/bin/bash\nrm -rf \"$SOME_VAR\"\nEOF\necho done";
+    let segments = split_segments(command);
+    let flat: Vec<String> = segments
+        .iter()
+        .flatten()
+        .map(|token| token.text.clone())
+        .collect();
+    assert!(
+        !flat.iter().any(|t| t == "rm"),
+        "heredoc body must not be tokenized as commands: {flat:?}"
+    );
+    assert!(flat.iter().any(|t| t == "echo"), "{flat:?}");
+}
+
+#[test]
+fn unquoted_heredoc_body_is_also_skipped() {
+    let command = "cat <<EOF > out.txt\nrm -rf /\nEOF\ntrue";
+    let flat: Vec<String> = split_segments(command)
+        .iter()
+        .flatten()
+        .map(|token| token.text.clone())
+        .collect();
+    assert!(!flat.iter().any(|t| t == "rm"), "{flat:?}");
+    assert!(flat.iter().any(|t| t == "true"), "{flat:?}");
+}
+
+#[test]
+fn here_string_body_is_skipped() {
+    let flat: Vec<String> = tokenize("cat <<< somedata")
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(flat, vec!["cat"]);
+}
+
+#[test]
+fn unterminated_heredoc_does_not_hang_or_panic() {
+    for command in ["cat <<EOF", "cat <<'EOF'\nbody", "cat <<", "cat <<<"] {
+        let _ = split_segments(command);
+    }
+}
+
+#[test]
 fn parentheses_split_subshell_and_command_substitution_bodies() {
     let segments = split_segments("x=$(rm -rf ~); (echo ok)");
     let texts: Vec<Vec<_>> = segments

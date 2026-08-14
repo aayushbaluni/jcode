@@ -336,7 +336,7 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         tokens
             .iter()
             .skip(1)
-            .filter(|t| !t.is_flag() && !t.is_operator)
+            .filter(|t| !t.is_flag() && !t.is_operator && !t.is_redirect_target)
             .collect()
     } else {
         Vec::new()
