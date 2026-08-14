@@ -245,6 +245,21 @@ pub fn is_safe_env_file_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
+/// Opt-in allowlist of hosts that may be reached over plaintext `http://`
+/// beyond the private/loopback set recognized below.
+///
+/// Internal AI infrastructure is commonly reachable only over a corporate LAN
+/// or VPN, under a name that is neither `localhost`, nor `*.local`, nor a
+/// literal private IP (issue #938). Those deployments cannot be expressed by
+/// address shape alone, so they require the operator to name them explicitly.
+///
+/// Format: comma or whitespace separated hostnames. A leading `.` or `*.`
+/// matches any subdomain, so `.corp.example` allows `ai.corp.example`. The
+/// value is read from the environment on each call so a change takes effect
+/// without a restart; the list is empty by default, which preserves the
+/// previous behavior for everyone who does not set it.
+pub const INSECURE_HTTP_HOSTS_ENV: &str = "JCODE_ALLOW_INSECURE_HTTP_HOSTS";
+
 pub fn normalize_api_base(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -259,12 +274,51 @@ pub fn normalize_api_base(raw: &str) -> Option<String> {
 
     if scheme == "http" {
         let host = parsed.host_str()?;
-        if !allows_insecure_http_host(host) {
+        if !allows_insecure_http_host(host) && !is_operator_allowed_insecure_host(host) {
             return None;
         }
     }
 
     Some(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Whether the operator explicitly allowlisted this host for plaintext http.
+fn is_operator_allowed_insecure_host(host: &str) -> bool {
+    let Ok(raw) = std::env::var(INSECURE_HTTP_HOSTS_ENV) else {
+        return false;
+    };
+    host_matches_allowlist(host, &raw)
+}
+
+/// Match a host against the allowlist value, ignoring case and empty entries.
+///
+/// Split out from the environment read so the matching rules stay testable
+/// without mutating process state.
+fn host_matches_allowlist(host: &str, allowlist: &str) -> bool {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+
+    allowlist
+        .split([',', ' ', '\t', '\n', ';'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let entry = entry.trim_end_matches('.').to_ascii_lowercase();
+            // A wildcard entry matches subdomains but never a bare suffix, so
+            // `.corp.example` allows `ai.corp.example` but not `evilcorp.example`.
+            if let Some(suffix) = entry.strip_prefix("*.").or_else(|| entry.strip_prefix('.')) {
+                return !suffix.is_empty() && host.ends_with(&format!(".{suffix}"));
+            }
+            !entry.is_empty() && host == entry
+        })
 }
 
 fn allows_insecure_http_host(host: &str) -> bool {
@@ -373,6 +427,115 @@ mod tests {
     fn normalize_api_base_rejects_public_http_hosts() {
         assert_eq!(normalize_api_base("http://example.com/v1"), None);
         assert_eq!(normalize_api_base("http://8.8.8.8/v1"), None);
+    }
+
+    #[test]
+    fn allowlist_permits_named_internal_hosts_over_plain_http() {
+        // #938: internal infrastructure reachable only by name over a VPN,
+        // which no address-shape rule can recognize.
+        let list = "ai.corp.internal, llm-gw.example.net";
+        assert!(host_matches_allowlist("ai.corp.internal", list));
+        assert!(host_matches_allowlist("llm-gw.example.net", list));
+        // Case and a trailing root dot are the same host.
+        assert!(host_matches_allowlist("AI.Corp.Internal.", list));
+    }
+
+    #[test]
+    fn allowlist_wildcard_matches_subdomains_but_not_a_bare_suffix() {
+        // `evilcorp.example` must not be allowed by `.corp.example`; that is
+        // the classic suffix-match hole.
+        for list in [".corp.example", "*.corp.example"] {
+            assert!(host_matches_allowlist("ai.corp.example", list), "{list}");
+            assert!(host_matches_allowlist("a.b.corp.example", list), "{list}");
+            assert!(!host_matches_allowlist("corp.example", list), "{list}");
+            assert!(!host_matches_allowlist("evilcorp.example", list), "{list}");
+            assert!(
+                !host_matches_allowlist("corp.example.attacker", list),
+                "{list}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_does_not_permit_unrelated_or_partial_hosts() {
+        let list = "ai.corp.internal";
+        assert!(!host_matches_allowlist("example.com", list));
+        assert!(!host_matches_allowlist("corp.internal", list));
+        assert!(!host_matches_allowlist(
+            "ai.corp.internal.attacker.com",
+            list
+        ));
+        assert!(!host_matches_allowlist("notai.corp.internal", list));
+    }
+
+    #[test]
+    fn an_empty_or_absent_allowlist_allows_nothing() {
+        // The default must preserve the previous behavior exactly.
+        for list in ["", "   ", ",", " , ; "] {
+            assert!(!host_matches_allowlist("example.com", list), "{list:?}");
+            assert!(
+                !host_matches_allowlist("ai.corp.internal", list),
+                "{list:?}"
+            );
+        }
+        // A blank entry must never act as a wildcard.
+        assert!(!host_matches_allowlist("example.com", "."));
+        assert!(!host_matches_allowlist("example.com", "*."));
+    }
+
+    #[test]
+    fn allowlist_accepts_several_separators() {
+        for list in [
+            "a.internal,b.internal",
+            "a.internal b.internal",
+            "a.internal;b.internal",
+            "a.internal\nb.internal",
+        ] {
+            assert!(host_matches_allowlist("a.internal", list), "{list:?}");
+            assert!(host_matches_allowlist("b.internal", list), "{list:?}");
+            assert!(!host_matches_allowlist("c.internal", list), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_is_honored_end_to_end_by_normalize_api_base() {
+        // Drives the real public entry point through the real environment
+        // variable, so the wiring is covered and not just the matcher.
+        const HOST: &str = "ai.corp.internal";
+        let url = format!("http://{HOST}:8000/v1/");
+        let previous = std::env::var(INSECURE_HTTP_HOSTS_ENV).ok();
+
+        unsafe { std::env::remove_var(INSECURE_HTTP_HOSTS_ENV) };
+        assert_eq!(normalize_api_base(&url), None, "rejected by default");
+
+        unsafe { std::env::set_var(INSECURE_HTTP_HOSTS_ENV, HOST) };
+        assert_eq!(
+            normalize_api_base(&url).as_deref(),
+            Some("http://ai.corp.internal:8000/v1"),
+            "allowlisted host must be accepted and normalized"
+        );
+        // A different host is still rejected while the variable is set.
+        assert_eq!(normalize_api_base("http://example.com/v1"), None);
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(INSECURE_HTTP_HOSTS_ENV, value),
+                None => std::env::remove_var(INSECURE_HTTP_HOSTS_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn allowlist_never_relaxes_the_https_or_scheme_rules() {
+        // The allowlist only concerns the http host check; a non-http(s)
+        // scheme stays rejected however the host is named.
+        assert_eq!(normalize_api_base("ftp://ai.corp.internal/v1"), None);
+        assert_eq!(normalize_api_base("file:///etc/passwd"), None);
+        // https to any host is unaffected and needs no allowlist entry.
+        assert_eq!(
+            normalize_api_base("https://ai.corp.internal/v1/").as_deref(),
+            Some("https://ai.corp.internal/v1")
+        );
     }
 
     #[test]
