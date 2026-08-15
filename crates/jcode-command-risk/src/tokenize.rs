@@ -14,6 +14,9 @@ pub struct Token {
     pub receives_pipe: bool,
     /// True for `>` / `>|` redirect destinations, which are truncated on open.
     pub is_truncating_redirect_target: bool,
+    /// True for any redirect destination or source (`>`, `>>`, `>|`, `<`).
+    /// These are syntax, never operands of the command itself (#932).
+    pub is_redirect_target: bool,
     /// True for control operators like `&&`, which are never path targets.
     pub is_operator: bool,
 }
@@ -24,6 +27,7 @@ impl Token {
             text: text.into(),
             receives_pipe: false,
             is_truncating_redirect_target: false,
+            is_redirect_target: false,
             is_operator: false,
         }
     }
@@ -51,6 +55,12 @@ impl Token {
         }
         self.text.contains('r') || self.text.contains('R')
     }
+}
+
+/// Whether a partially built word is only the digits of a redirect's file
+/// descriptor, as in the `2` of `2>/dev/null`.
+fn is_fd_number(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Characters that separate one command from the next.
@@ -98,6 +108,7 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     let mut has_content = false;
     let mut chars = command.chars().peekable();
     let mut pending_redirect = false;
+    let mut pending_any_redirect = false;
 
     macro_rules! flush {
         () => {
@@ -108,6 +119,10 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     if pending_redirect {
                         token.is_truncating_redirect_target = true;
                         pending_redirect = false;
+                    }
+                    if pending_any_redirect {
+                        token.is_redirect_target = true;
+                        pending_any_redirect = false;
                     }
                     has_content = false;
                 }
@@ -175,6 +190,12 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 tokens.push(op);
             }
             '>' => {
+                // A bare file descriptor immediately before the operator is part
+                // of the redirect (`2>file`), not a path operand (#932).
+                if is_fd_number(&current) {
+                    current.clear();
+                    has_content = false;
+                }
                 flush!();
                 // `>>` appends and does not truncate, so it is far less
                 // destructive; only a single `>` clobbers.
@@ -186,8 +207,32 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     }
                     pending_redirect = true;
                 }
+                // `>&1` duplicates a descriptor rather than naming a file, and
+                // the digits that follow are not a path either.
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&'-') {
+                        chars.next();
+                    }
+                    pending_redirect = false;
+                } else {
+                    pending_any_redirect = true;
+                }
             }
-            '<' => flush!(),
+            '<' => {
+                if is_fd_number(&current) {
+                    current.clear();
+                    has_content = false;
+                }
+                flush!();
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                }
+                pending_any_redirect = true;
+            }
             _ => {
                 has_content = true;
                 current.push(c);

@@ -106,3 +106,16 @@ fn parentheses_split_subshell_and_command_substitution_bodies() {
         vec![vec!["x=$"], vec!["rm", "-rf", "~"], vec!["echo", "ok"]]
     );
 }
+
+#[test]
+fn redirect_syntax_does_not_become_operands() {
+    // #932: the file descriptor and the redirect destination are syntax, not
+    // arguments; neither is ever a path the command acts on.
+    let segments = split_segments("rm -rf build 2>/dev/null");
+    let operands: Vec<_> = segments[0]
+        .iter()
+        .filter(|token| !token.is_operator && !token.is_redirect_target)
+        .map(|token| token.text.clone())
+        .collect();
+    assert_eq!(operands, vec!["rm", "-rf", "build"]);
+}

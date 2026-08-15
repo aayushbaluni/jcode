@@ -336,7 +336,9 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         tokens
             .iter()
             .skip(1)
-            .filter(|t| !t.is_flag() && !t.is_operator)
+            // A redirect destination is written to, never an operand of the
+            // command, so it must not be counted as a deletion target (#932).
+            .filter(|t| !t.is_flag() && !t.is_operator && !t.is_redirect_target)
             .collect()
     } else {
         Vec::new()

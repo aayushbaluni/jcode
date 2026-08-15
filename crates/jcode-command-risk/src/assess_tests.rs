@@ -488,3 +488,36 @@ fn wrapper_value_flags_and_unbounded_globs_remain_guarded() {
         );
     }
 }
+
+#[test]
+fn stderr_redirect_is_not_a_deletion_target() {
+    // #932: `2>/dev/null` was parsed as two extra operands, `2` and `/dev/null`.
+    // `/dev/null` lands in the protected-path tier, which has no justification
+    // escape, so an ordinary cleanup line became permanently unrunnable.
+    for command in [
+        "rm -rf /home/u/proj/build 2>/dev/null",
+        "rm -rf /home/u/proj/build 2>&1",
+        "rm -rf /home/u/proj/build >/dev/null 2>&1",
+    ] {
+        let assessment = assess(command, &ctx());
+        assert!(
+            !assessment.level.is_absolute_deny(),
+            "{command} must stay runnable: {assessment:#?}"
+        );
+    }
+}
+
+#[test]
+fn redirect_destinations_are_not_deletion_targets() {
+    // Appends and input redirects are not operands either.
+    for command in [
+        "rm -rf /home/u/proj/build >> /home/u/proj/rm.log",
+        "rm -rf /home/u/proj/build < /home/u/proj/list.txt",
+    ] {
+        let assessment = assess(command, &ctx());
+        assert!(
+            !assessment.level.is_absolute_deny(),
+            "{command} must stay runnable: {assessment:#?}"
+        );
+    }
+}
