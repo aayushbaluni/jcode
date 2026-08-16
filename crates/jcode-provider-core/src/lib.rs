@@ -457,6 +457,19 @@ pub trait Provider: Send + Sync {
     }
 
     /// Simple completion that returns text directly (no streaming).
+    ///
+    /// A provider may report a failed turn either by returning `Err` or by
+    /// emitting [`StreamEvent::Error`] in-band. Both are surfaced as an error
+    /// here: swallowing the in-band variant turns a provider failure into an
+    /// empty success, which callers then report as "the model said the wrong
+    /// thing" while discarding the only useful diagnostic.
+    ///
+    /// This is what made issue #937 hard to diagnose: a Grok `402 Payment
+    /// Required: usage balance exhausted` arrived in-band, so `auth-test`
+    /// printed an empty smoke output and blamed the credential. #941 fixed
+    /// that runtime to return `Err`, but the in-band variant is still a legal
+    /// way to report failure and other runtimes use it, so the guarantee
+    /// belongs here rather than in each provider.
     async fn complete_simple(&self, prompt: &str, system: &str) -> Result<String> {
         use futures::StreamExt;
 
@@ -472,14 +485,32 @@ pub trait Provider: Send + Sync {
 
         let response = self.complete(&messages, &[], system, None).await?;
         let mut result = String::new();
+        let mut stream_error: Option<String> = None;
         tokio::pin!(response);
 
         while let Some(event) = response.next().await {
             match event {
                 Ok(StreamEvent::TextDelta(text)) => result.push_str(&text),
+                // Keep the first in-band error but drain the stream, so the
+                // provider's own cleanup still runs.
+                Ok(StreamEvent::Error { message, .. }) => {
+                    if stream_error.is_none() {
+                        stream_error = Some(message);
+                    }
+                }
                 Ok(_) => {}
                 Err(err) => return Err(err),
             }
+        }
+
+        if let Some(message) = stream_error {
+            // Text received before the failure is still the best evidence of
+            // how far the turn got, so include it rather than dropping it.
+            let trimmed = result.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("{message}");
+            }
+            anyhow::bail!("{message} (partial response: {trimmed:?})");
         }
 
         Ok(result)
