@@ -521,3 +521,52 @@ fn redirect_destinations_are_not_deletion_targets() {
         );
     }
 }
+
+#[test]
+fn issue_922_heredoc_body_is_not_classified_as_a_command() {
+    // The reporter's exact repro: writing a cleanup script that contains an
+    // `rm` line must not trip the irreversible tier, because the body is data
+    // written to a file, not commands that run.
+    let command = "cat > /tmp/repro.sh <<'EOF'\n#!/bin/bash\nrm -rf \"$SOME_VAR\"\nEOF\necho wrote";
+    assert_eq!(
+        level(command),
+        RiskLevel::Safe,
+        "{:#?}",
+        assess(command, &ctx())
+    );
+}
+
+#[test]
+fn issue_922_unquoted_heredoc_and_here_strings_are_also_inert() {
+    // An unquoted heredoc still writes data rather than running it, and the
+    // documented workarounds (base64/printf/sed assembly) are strictly more
+    // opaque to the scanner than the heredoc they replace.
+    let unquoted = "cat <<EOF > out.txt\nrm -rf /\nEOF\ntrue";
+    assert_eq!(level(unquoted), RiskLevel::Safe, "{unquoted:?}");
+
+    let here_string = "cat <<< somedata";
+    assert_eq!(level(here_string), RiskLevel::Safe, "{here_string:?}");
+}
+
+#[test]
+fn issue_922_a_real_rm_after_a_heredoc_is_still_caught() {
+    // Skipping the body consumes the newline that ended the command, so the
+    // separator must be re-emitted. Without that, the next command merges into
+    // the heredoc's segment and is never classified: a false negative created
+    // by a false-positive fix.
+    let command = "cat <<'EOF' > /tmp/x\nharmless\nEOF\nrm -rf ~";
+    assert_eq!(level(command), RiskLevel::Catastrophic);
+}
+
+#[test]
+fn issue_922_unterminated_heredocs_do_not_hang_or_panic() {
+    for command in [
+        "cat <<EOF",
+        "cat <<'EOF'\nbody",
+        "cat <<",
+        "cat <<<",
+        "cat <<-EOF\nbody",
+    ] {
+        let _ = assess(command, &ctx());
+    }
+}

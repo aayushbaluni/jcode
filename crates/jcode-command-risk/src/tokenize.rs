@@ -230,6 +230,23 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 flush!();
                 if chars.peek() == Some(&'<') {
                     chars.next();
+                    // `<<<` is a here-string: one inert data word follows.
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        skip_word(&mut chars);
+                        continue;
+                    }
+                    // A heredoc body is data written to a descriptor, never
+                    // commands that run, so classifying it produces pure
+                    // false positives (#922).
+                    skip_heredoc(&mut chars);
+                    // The body consumed the newline that ended this command,
+                    // so re-emit one. Otherwise the next command merges into
+                    // this segment and is never classified.
+                    let mut op = Token::word("\n");
+                    op.is_operator = true;
+                    tokens.push(op);
+                    continue;
                 }
                 pending_any_redirect = true;
             }
@@ -242,6 +259,72 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     flush!();
 
     tokens
+}
+
+/// Consume leading blanks and one shell word, discarding it.
+fn skip_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while matches!(chars.peek(), Some(' ') | Some('\t')) {
+        chars.next();
+    }
+    while let Some(&c) = chars.peek() {
+        if matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&') {
+            break;
+        }
+        chars.next();
+    }
+}
+
+/// Consume a heredoc: its delimiter and its entire body.
+///
+/// The body is data written to a file descriptor, never commands that execute,
+/// so classifying its text produces pure false positives. Writing a cleanup
+/// script that contains an `rm` line is an ordinary task the gate otherwise
+/// blocks outright (#922).
+fn skip_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while matches!(chars.peek(), Some(' ') | Some('\t') | Some('-')) {
+        chars.next();
+    }
+    // Read the delimiter, stripping the quoting that only controls expansion.
+    let mut delimiter = String::new();
+    while let Some(&c) = chars.peek() {
+        if matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '>' | '<') {
+            break;
+        }
+        chars.next();
+        if matches!(c, '\'' | '"' | '\\') {
+            continue;
+        }
+        delimiter.push(c);
+    }
+    if delimiter.is_empty() {
+        return;
+    }
+    // Skip the rest of the current line, then the body up to the terminator
+    // line. An unterminated heredoc consumes the remaining input, which matches
+    // how a shell reads it.
+    for c in chars.by_ref() {
+        if c == '\n' {
+            break;
+        }
+    }
+    let mut line = String::new();
+    loop {
+        match chars.next() {
+            Some('\n') | None => {
+                if line.trim() == delimiter {
+                    return;
+                }
+                if chars.peek().is_none() && line.is_empty() {
+                    return;
+                }
+                line.clear();
+                if chars.peek().is_none() {
+                    return;
+                }
+            }
+            Some(c) => line.push(c),
+        }
+    }
 }
 
 #[cfg(test)]
