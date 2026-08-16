@@ -1255,9 +1255,25 @@ async fn handle_comm_stop_terminates_detached_tasks_without_a_live_agent() {
         "stop should succeed for a member with no live agent"
     );
 
-    let _ = child.wait();
+    // `child.wait()` would block until the process exits, which silently
+    // waits out a survivor and makes the assertion below vacuous. Poll for a
+    // bounded time instead, reaping non-blockingly so the check fails fast
+    // when termination did not happen.
+    let mut died = false;
+    for _ in 0..50 {
+        let _ = child.try_wait();
+        if !crate::platform::is_process_running(pid) {
+            died = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !died {
+        let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
+        let _ = child.wait();
+    }
     assert!(
-        !crate::platform::is_process_running(pid),
+        died,
         "a stop that reports success must not leave the detached process running"
     );
 
@@ -1385,11 +1401,22 @@ async fn handle_comm_stop_terminates_detached_tasks_of_stopped_worker() {
     assert!(saw_response, "no stop response received");
 
     // The worker's detached process group must have been terminated.
-    let _ = child.wait();
-    assert!(
-        !crate::platform::is_process_running(pid),
-        "detached process should be killed by swarm stop"
-    );
+    // Poll rather than `child.wait()`, which would block until the process
+    // exits and so quietly wait out a survivor instead of failing.
+    let mut died = false;
+    for _ in 0..50 {
+        let _ = child.try_wait();
+        if !crate::platform::is_process_running(pid) {
+            died = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !died {
+        let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
+        let _ = child.wait();
+    }
+    assert!(died, "detached process should be killed by swarm stop");
 
     // Status file must be marked failed so reload recovery ignores it.
     let status = manager
