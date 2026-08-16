@@ -1463,7 +1463,16 @@ impl BackgroundTaskManager {
             let Some(pid) = task.pid else {
                 continue;
             };
-            if crate::platform::signal_detached_process_group(pid, libc::SIGKILL).is_ok() {
+            // `libc::SIGKILL` does not exist on Windows, where the platform
+            // helper takes a placeholder signal and terminates the job object.
+            // Matching the existing `cancel_with_grace` split keeps this
+            // compiling on every supported target.
+            #[cfg(unix)]
+            let signalled =
+                crate::platform::signal_detached_process_group(pid, libc::SIGKILL).is_ok();
+            #[cfg(not(unix))]
+            let signalled = crate::platform::signal_detached_process_group(pid, 0).is_ok();
+            if signalled {
                 terminated += 1;
             }
             let mut status = task.clone();

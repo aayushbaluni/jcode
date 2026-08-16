@@ -710,7 +710,10 @@ async fn terminate_detached_tasks_scopes_to_owning_session_and_pid() -> Result<(
     let terminated = manager
         .terminate_detached_tasks_for_session("session-stop-a")
         .await;
-    assert_eq!(terminated, 1, "only session A's detached task is terminated");
+    assert_eq!(
+        terminated, 1,
+        "only session A's detached task is terminated"
+    );
 
     let _ = child_a.wait();
     assert!(

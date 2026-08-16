@@ -1135,6 +1135,136 @@ async fn spawn_admission_lock_serializes_per_swarm_only() {
     );
 }
 
+/// Regression for the reload case in #940: `handle_comm_stop` succeeds when a
+/// swarm member has no live agent entry (the response is `Done` whenever
+/// `removed_swarm_id.is_some()`), which is exactly what a reload leaves
+/// behind - the agent is gone while its detached command keeps running.
+///
+/// Termination must therefore not sit inside the `if let Some(agent_arc)`
+/// branch, or the stop reports success while the process survives.
+#[cfg(unix)]
+#[tokio::test]
+async fn handle_comm_stop_terminates_detached_tasks_without_a_live_agent() {
+    use crate::background::global as bg_global;
+    use crate::server::{ChannelSubscriptions, SessionInterruptQueues, SwarmMutationRuntime};
+    use chrono::Utc;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let swarm_id = "swarm-stop-noagent";
+    let requester = "coord-na";
+    let worker = "worker-na";
+
+    let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+    // No entry for `worker`: the agent is already gone, as after a reload.
+    let sessions = Arc::new(RwLock::new(HashMap::new()));
+    let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_members = Arc::new(RwLock::new(HashMap::from([
+        (requester.to_string(), {
+            let (m, _rx) = member(requester, Some(swarm_id), "coordinator");
+            let mut m = m;
+            m.report_back_to_session_id = Some(requester.to_string());
+            m
+        }),
+        (worker.to_string(), {
+            let (m, _rx) = member(worker, Some(swarm_id), "agent");
+            let mut m = m;
+            m.report_back_to_session_id = Some(requester.to_string());
+            m
+        }),
+    ])));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::from([(
+        swarm_id.to_string(),
+        HashSet::from([requester.to_string(), worker.to_string()]),
+    )])));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::from([(
+        swarm_id.to_string(),
+        requester.to_string(),
+    )])));
+    let swarm_plans: Arc<RwLock<HashMap<String, VersionedPlan>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions: ChannelSubscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions_by_session: ChannelSubscriptions =
+        Arc::new(RwLock::new(HashMap::new()));
+    let event_history = Arc::new(RwLock::new(VecDeque::new()));
+    let event_counter = Arc::new(AtomicU64::new(1));
+    let (swarm_event_tx, _swarm_event_rx) = broadcast::channel(32);
+    let mutation_runtime = SwarmMutationRuntime::default();
+
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg("sleep 120")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = crate::platform::spawn_detached(&mut cmd).expect("spawn detached child");
+    let pid = child.id();
+    let manager = bg_global();
+    let info = manager.reserve_task_info();
+    manager
+        .register_detached_task(
+            &info,
+            "bash",
+            Some("cargo test".to_string()),
+            worker,
+            pid,
+            &Utc::now().to_rfc3339(),
+            false,
+            false,
+        )
+        .await;
+    assert!(crate::platform::is_process_running(pid));
+
+    handle_comm_stop(
+        201,
+        requester.to_string(),
+        worker.to_string(),
+        false,
+        &client_tx,
+        &sessions,
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_coordinators,
+        &swarm_plans,
+        &channel_subscriptions,
+        &channel_subscriptions_by_session,
+        &event_history,
+        &event_counter,
+        &swarm_event_tx,
+        &soft_interrupt_queues,
+        &mutation_runtime,
+    )
+    .await;
+
+    // The stop still reports success, because swarm membership was removed.
+    let mut saw_done = false;
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(2000), client_rx.recv()).await
+    {
+        match event.expect("channel open") {
+            ServerEvent::Error { message, .. } => panic!("stop failed: {message}"),
+            ServerEvent::Done { id } => {
+                assert_eq!(id, 201);
+                saw_done = true;
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert!(
+        saw_done,
+        "stop should succeed for a member with no live agent"
+    );
+
+    let _ = child.wait();
+    assert!(
+        !crate::platform::is_process_running(pid),
+        "a stop that reports success must not leave the detached process running"
+    );
+
+    let _ = std::fs::remove_file(manager.status_path_for(&info.task_id));
+    let _ = std::fs::remove_file(manager.output_path_for(&info.task_id));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn handle_comm_stop_terminates_detached_tasks_of_stopped_worker() {
@@ -1180,7 +1310,8 @@ async fn handle_comm_stop_terminates_detached_tasks_of_stopped_worker() {
     let swarm_plans: Arc<RwLock<HashMap<String, VersionedPlan>>> =
         Arc::new(RwLock::new(HashMap::new()));
     let channel_subscriptions: ChannelSubscriptions = Arc::new(RwLock::new(HashMap::new()));
-    let channel_subscriptions_by_session: ChannelSubscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions_by_session: ChannelSubscriptions =
+        Arc::new(RwLock::new(HashMap::new()));
     let event_history = Arc::new(RwLock::new(VecDeque::new()));
     let event_counter = Arc::new(AtomicU64::new(1));
     let (swarm_event_tx, _swarm_event_rx) = broadcast::channel(32);
@@ -1239,7 +1370,8 @@ async fn handle_comm_stop_terminates_detached_tasks_of_stopped_worker() {
 
     // The response should be a success (Done), not an error.
     let mut saw_response = false;
-    while let Ok(event) = tokio::time::timeout(Duration::from_millis(2000), client_rx.recv()).await {
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(2000), client_rx.recv()).await
+    {
         match event.expect("channel open") {
             ServerEvent::Error { message, .. } => panic!("stop failed: {message}"),
             ServerEvent::Done { id } => {

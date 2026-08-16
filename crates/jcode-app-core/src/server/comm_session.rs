@@ -1085,26 +1085,31 @@ pub(super) async fn handle_comm_stop(
         return;
     };
 
+    // Cascade-terminate detached background tasks this session left behind
+    // (e.g. bash commands persisted into the background by a server reload,
+    // like long `cargo test` runs). Without this, stopping a worker only
+    // removes the session while its reload-persisted commands keep running,
+    // burning CPU until manually killed. See issue #940.
+    //
+    // This runs before the live-agent branch on purpose. A stop succeeds
+    // whenever swarm membership existed, even with no agent in `sessions` --
+    // which is exactly the state a reload leaves behind, and exactly when the
+    // orphaned command is most likely to still be running.
+    let terminated_tasks = crate::background::global()
+        .terminate_detached_tasks_for_session(&target_session)
+        .await;
+    if terminated_tasks > 0 {
+        crate::logging::info(&format!(
+            "stop session={} terminated {} detached background task(s)",
+            target_session, terminated_tasks
+        ));
+    }
+
     let removed_agent = super::remove_session_entry(sessions, &target_session).await;
     let removed_live_agent = removed_agent.is_some();
     if let Some(agent_arc) = removed_agent {
         remove_session_interrupt_queue(soft_interrupt_queues, &target_session).await;
         remove_background_tool_signal(&target_session);
-        // Cascade-terminate detached background tasks this session left behind
-        // (e.g. bash commands persisted into the background by a server reload,
-        // like long `cargo test` runs). Without this, stopping a worker only
-        // removes the session while its reload-persisted commands keep running
-        // and re-forking under the daemon, burning CPU until manually killed.
-        // See https://github.com/1jehuang/jcode/issues/940
-        let terminated = crate::background::global()
-            .terminate_detached_tasks_for_session(&target_session)
-            .await;
-        if terminated > 0 {
-            crate::logging::info(&format!(
-                "stop session={} terminated {} detached background task(s)",
-                target_session, terminated
-            ));
-        }
         if let Ok(mut agent) = agent_arc.try_lock() {
             agent.mark_closed();
             let memory_enabled = agent.memory_enabled();
