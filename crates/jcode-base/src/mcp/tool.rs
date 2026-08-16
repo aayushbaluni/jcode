@@ -110,6 +110,30 @@ pub fn dispatch_name(server_name: &str, tool_name: &str) -> String {
     format!("mcp__{}__{}", server_name, tool_name).replace('-', "_")
 }
 
+/// Warn when two distinct remote tools map to the same dispatch name.
+///
+/// `dispatch_name` normalizes `-` to `_`, so `query-docs` and `query_docs`
+/// (or servers `a-b` and `a_b`) collapse to one key. The registry stores tools
+/// in a map, so the second registration silently replaces the first and one
+/// tool becomes unreachable while still being listed by `mcp list`. Renaming
+/// here would break the mapping back to the server's real tool name, so the
+/// collision is surfaced rather than resolved.
+fn warn_on_dispatch_collisions(tools: &[(String, Arc<dyn Tool>)]) {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (name, _) in tools {
+        *seen.entry(name.as_str()).or_default() += 1;
+    }
+    for (name, count) in seen {
+        if count > 1 {
+            crate::logging::warn(&format!(
+                "MCP dispatch name collision: {count} tools map to '{name}' after \
+                 hyphen normalization; only the last one registered will be callable. \
+                 Rename the conflicting tools or servers to differ by more than -/_."
+            ));
+        }
+    }
+}
+
 /// Create tools from an MCP manager
 pub async fn create_mcp_tools(manager: Arc<RwLock<McpManager>>) -> Vec<(String, Arc<dyn Tool>)> {
     let mgr = manager.read().await;
@@ -122,6 +146,7 @@ pub async fn create_mcp_tools(manager: Arc<RwLock<McpManager>>) -> Vec<(String, 
         let mcp_tool = McpTool::new(server_name, tool_def, Arc::clone(&manager));
         tools.push((prefixed_name, Arc::new(mcp_tool) as Arc<dyn Tool>));
     }
+    warn_on_dispatch_collisions(&tools);
     tools
 }
 
@@ -161,6 +186,36 @@ mod tests {
         assert_eq!(
             dispatch_name("hyphenated-server", "query-docs"),
             "mcp__hyphenated_server__query_docs"
+        );
+    }
+
+    /// The server-prefix form used by callers that scan the registry by
+    /// prefix. It must normalize the server segment the same way, or a
+    /// prefix scan will not match the names actually registered.
+    #[test]
+    fn the_empty_tool_form_yields_the_registered_server_prefix() {
+        assert_eq!(dispatch_name("my-server", ""), "mcp__my_server__");
+        assert!(
+            dispatch_name("my-server", "some-tool").starts_with(&dispatch_name("my-server", ""))
+        );
+    }
+
+    /// Normalization maps two distinct remote names onto one dispatch name.
+    /// The registry is a map, so one tool would silently win; this detects
+    /// the case so it can be reported instead of losing a tool quietly.
+    #[test]
+    fn colliding_dispatch_names_are_detected() {
+        // Same server, tool names differing only by the separator.
+        assert_eq!(
+            dispatch_name("srv", "query-docs"),
+            dispatch_name("srv", "query_docs")
+        );
+        // Different servers that collapse to the same segment.
+        assert_eq!(dispatch_name("a-b", "t"), dispatch_name("a_b", "t"));
+        // Names that differ by more than -/_ must stay distinct.
+        assert_ne!(
+            dispatch_name("srv", "query-docs"),
+            dispatch_name("srv", "query-doc")
         );
     }
 }
