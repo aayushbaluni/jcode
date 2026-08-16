@@ -1570,6 +1570,109 @@ mod tests {
         ));
     }
 
+    /// Emits a caller-supplied event sequence, so `complete_simple` can be
+    /// driven over a realistic stream without any network.
+    struct ScriptedProvider(Vec<StreamEvent>);
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> Result<EventStream> {
+            let events: Vec<Result<StreamEvent>> = self.0.iter().cloned().map(Ok).collect();
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        fn name(&self) -> &str {
+            "scripted-provider"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(ScriptedProvider(self.0.clone()))
+        }
+    }
+
+    fn error_event(message: &str) -> StreamEvent {
+        StreamEvent::Error {
+            message: message.to_string(),
+            retry_after_secs: None,
+        }
+    }
+
+    /// Issue #937: an in-band error must not be reported as an empty success.
+    /// Returning `Ok("")` made `auth-test` print an empty smoke output and
+    /// blame the credential for what was actually a billing failure.
+    #[tokio::test]
+    async fn an_in_band_error_fails_instead_of_returning_empty_text() {
+        let provider = ScriptedProvider(vec![error_event(
+            "API error (status 402 Payment Required): usage balance exhausted",
+        )]);
+
+        let err = provider
+            .complete_simple("hi", "")
+            .await
+            .expect_err("an in-band error must not be reported as success");
+        assert!(
+            err.to_string().contains("402 Payment Required"),
+            "the provider message must survive: {err}"
+        );
+    }
+
+    /// Text seen before the failure is the best evidence of how far the turn
+    /// got, so it is preserved rather than discarded.
+    #[tokio::test]
+    async fn partial_text_before_an_in_band_error_is_kept_in_the_message() {
+        let provider = ScriptedProvider(vec![
+            StreamEvent::TextDelta("AUTH".to_string()),
+            error_event("stream aborted"),
+        ]);
+
+        let err = provider.complete_simple("hi", "").await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("stream aborted"), "{text}");
+        assert!(text.contains("AUTH"), "partial text must be kept: {text}");
+    }
+
+    /// The first error is reported, and the stream is still drained so the
+    /// provider's own cleanup runs.
+    #[tokio::test]
+    async fn the_first_in_band_error_is_the_one_reported() {
+        let provider = ScriptedProvider(vec![
+            error_event("first failure"),
+            error_event("second failure"),
+        ]);
+
+        let text = provider
+            .complete_simple("hi", "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("first failure"), "{text}");
+        assert!(!text.contains("second failure"), "{text}");
+    }
+
+    /// A successful turn is unaffected: non-text events are still ignored and
+    /// the concatenated text is returned.
+    #[tokio::test]
+    async fn a_successful_stream_still_returns_its_concatenated_text() {
+        let provider = ScriptedProvider(vec![
+            StreamEvent::TextDelta("AUTH_".to_string()),
+            StreamEvent::TextDelta("TEST_OK".to_string()),
+            StreamEvent::MessageEnd {
+                stop_reason: Some("end_turn".to_string()),
+            },
+        ]);
+
+        assert_eq!(
+            provider.complete_simple("hi", "").await.unwrap(),
+            "AUTH_TEST_OK"
+        );
+    }
+
     struct SnapshotTestProvider;
 
     #[async_trait]
