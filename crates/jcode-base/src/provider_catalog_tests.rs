@@ -227,6 +227,99 @@ fn auth_issue_lan_openai_compatible_bases_are_valid_for_local_model_servers() {
     assert_eq!(normalize_api_base("http://example.com/v1"), None);
 }
 
+/// Issue #938 acceptance, exercised through the API the setup flow actually
+/// calls (`provider_catalog::normalize_api_base`, re-exported here), from a
+/// crate whose test binary runs on this machine.
+///
+/// Each assertion maps to one stated requirement of the issue.
+#[test]
+fn issue_938_internal_endpoints_are_configurable_over_plain_http() {
+    let _lock = crate::storage::lock_test_env();
+    let _guard = EnvGuard::save(&[INSECURE_HTTP_HOSTS_ENV]);
+    crate::env::remove_var(INSECURE_HTTP_HOSTS_ENV);
+
+    // Requirement: the reporter's confirmed-working case must keep working.
+    assert_eq!(
+        normalize_api_base("http://192.168.1.25:8000/v1/").as_deref(),
+        Some("http://192.168.1.25:8000/v1"),
+        "a private IP over http is the path the reporter verified on 0.74.6"
+    );
+
+    // Requirement: ".loc should be accepted" (reporter's explicit ask).
+    assert_eq!(
+        normalize_api_base("http://ai.loc:8000/v1").as_deref(),
+        Some("http://ai.loc:8000/v1")
+    );
+    assert_eq!(
+        normalize_api_base("http://AI.LOC:8000/v1").as_deref(),
+        Some("http://AI.LOC:8000/v1"),
+        "host matching is case-insensitive"
+    );
+    // Regression guard: .loc must be a suffix, never a substring, or a public
+    // host would be silently admitted.
+    for rejected in [
+        "http://loc.example.com/v1",
+        "http://myloc/v1",
+        "http://local.example.com/v1",
+    ] {
+        assert_eq!(normalize_api_base(rejected), None, "{rejected}");
+    }
+
+    // Requirement: an internal host reachable only by name works once the
+    // operator allowlists it, and not before.
+    assert_eq!(
+        normalize_api_base("http://ai.corp.internal:8000/v1"),
+        None,
+        "an unlisted internal name stays rejected by default"
+    );
+    crate::env::set_var(INSECURE_HTTP_HOSTS_ENV, "ai.corp.internal");
+    assert_eq!(
+        normalize_api_base("http://ai.corp.internal:8000/v1/").as_deref(),
+        Some("http://ai.corp.internal:8000/v1"),
+        "the allowlisted host is accepted and trailing-slash normalized"
+    );
+    assert_eq!(
+        normalize_api_base("http://example.com/v1"),
+        None,
+        "allowlisting one host must not open up every other host"
+    );
+
+    // Requirement: the allowlist relaxes only the http host check.
+    assert_eq!(normalize_api_base("ftp://ai.corp.internal/v1"), None);
+    assert_eq!(
+        normalize_api_base("https://ai.corp.internal/v1/").as_deref(),
+        Some("https://ai.corp.internal/v1"),
+        "https to any host needs no allowlist entry"
+    );
+
+    // Wildcard entries match subdomains but never a bare suffix.
+    crate::env::set_var(INSECURE_HTTP_HOSTS_ENV, ".corp.example");
+    assert!(normalize_api_base("http://ai.corp.example/v1").is_some());
+    assert_eq!(
+        normalize_api_base("http://evilcorp.example/v1"),
+        None,
+        "a wildcard must not admit a lookalike registrable domain"
+    );
+}
+
+/// The profiles jcode ships must all survive the tightened predicate, so the
+/// change cannot break an existing provider's configured endpoint.
+#[test]
+fn issue_938_shipped_profile_bases_still_normalize_unchanged() {
+    let _lock = crate::storage::lock_test_env();
+    let _guard = EnvGuard::save(&[INSECURE_HTTP_HOSTS_ENV]);
+    crate::env::remove_var(INSECURE_HTTP_HOSTS_ENV);
+
+    for profile in openai_compatible_profiles() {
+        assert_eq!(
+            normalize_api_base(profile.api_base).as_deref(),
+            Some(profile.api_base),
+            "shipped profile {} must still resolve",
+            profile.id
+        );
+    }
+}
+
 #[test]
 fn auth_issue_runtime_display_name_tracks_direct_compatible_profiles() {
     let _lock = crate::storage::lock_test_env();
