@@ -249,6 +249,42 @@ fn claim_update_fetch_slot() -> bool {
     std::fs::write(&marker, b"").is_ok()
 }
 
+/// Resolve the ref to compare HEAD against for update checks.
+///
+/// Normally this is the branch's upstream (`@{u}`). A source checkout whose
+/// branch has no tracking ref makes `@{u}` fail, which previously made the
+/// whole check return `None` and the caller report "up to date" forever,
+/// however far behind the checkout actually was (issue #912). Creating a
+/// local branch without `-u` is the normal shape of a local self-dev fix, so
+/// this is easy to hit and silent when it happens.
+///
+/// Falls back to the remote's default branch, which is what an untracked
+/// local branch is almost always behind. Returns `None` only when no
+/// comparison ref exists at all, so "cannot determine" stays distinguishable
+/// from "definitely current".
+fn upstream_compare_ref(repo_dir: &std::path::Path) -> Option<String> {
+    let resolves = |rev: &str| -> bool {
+        ProcessCommand::new("git")
+            .args(["rev-parse", "--verify", "--quiet", rev])
+            .current_dir(repo_dir)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    };
+
+    if resolves("@{u}") {
+        return Some("@{u}".to_string());
+    }
+    // `origin/HEAD` is the remote's default branch when the symref exists;
+    // fall back to the conventional names when it was never set up.
+    for candidate in ["origin/HEAD", "origin/master", "origin/main"] {
+        if resolves(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 pub fn check_for_updates() -> Option<bool> {
     let repo_dir = get_repo_dir()?;
 
@@ -266,8 +302,9 @@ pub fn check_for_updates() -> Option<bool> {
     // When the fetch slot was claimed by another recent process, still answer
     // from the (fresh enough) local refs instead of skipping the check.
 
+    let compare_ref = upstream_compare_ref(&repo_dir)?;
     let behind = ProcessCommand::new("git")
-        .args(["rev-list", "--count", "HEAD..@{u}"])
+        .args(["rev-list", "--count", &format!("HEAD..{compare_ref}")])
         .current_dir(&repo_dir)
         .output()
         .ok()?;
@@ -288,8 +325,9 @@ pub fn check_for_updates() -> Option<bool> {
 /// `None` when the repo or upstream cannot be inspected.
 pub fn local_commits_ahead_of_upstream() -> Option<bool> {
     let repo_dir = get_repo_dir()?;
+    let compare_ref = upstream_compare_ref(&repo_dir)?;
     let ahead = ProcessCommand::new("git")
-        .args(["rev-list", "--count", "@{u}..HEAD"])
+        .args(["rev-list", "--count", &format!("{compare_ref}..HEAD")])
         .current_dir(&repo_dir)
         .output()
         .ok()?;
@@ -515,5 +553,116 @@ fn reload_server_after_update(reason: &str) {
                 reason, exe, error
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod upstream_compare_ref_tests {
+    use super::upstream_compare_ref;
+    use std::path::Path;
+    use std::process::Command as ProcessCommand;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = ProcessCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git should be runnable in tests");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A bare "remote" plus a clone of it, so the refs under test are real
+    /// rather than simulated.
+    fn repo_with_remote() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let remote = tmp.path().join("remote.git");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&remote).unwrap();
+
+        git(
+            tmp.path(),
+            &["init", "--bare", "-b", "master", "remote.git"],
+        );
+        git(
+            tmp.path(),
+            &["clone", remote.to_str().unwrap(), work.to_str().unwrap()],
+        );
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["commit", "--allow-empty", "-m", "base"]);
+        git(&work, &["push", "-u", "origin", "master"]);
+        (tmp, work)
+    }
+
+    #[test]
+    fn a_tracked_branch_uses_its_own_upstream() {
+        let (_tmp, work) = repo_with_remote();
+        assert_eq!(upstream_compare_ref(&work).as_deref(), Some("@{u}"));
+    }
+
+    /// Issue #912: `git checkout -b local-fix` with no `-u` is the normal
+    /// shape of a local self-dev fix. Before the fix this returned nothing
+    /// usable and the caller reported "up to date" forever.
+    #[test]
+    fn an_untracked_branch_falls_back_to_the_remote_default() {
+        let (_tmp, work) = repo_with_remote();
+        git(&work, &["checkout", "-b", "local-fix"]);
+
+        let resolved = upstream_compare_ref(&work);
+        assert!(
+            resolved.is_some(),
+            "an untracked branch must still resolve a comparison ref"
+        );
+        assert_ne!(
+            resolved.as_deref(),
+            Some("@{u}"),
+            "there is no upstream, so @{{u}} must not be chosen"
+        );
+    }
+
+    /// The resolved ref must actually work as a rev-list endpoint, since that
+    /// is the only thing the caller does with it.
+    #[test]
+    fn the_fallback_ref_counts_commits_behind_the_remote() {
+        let (_tmp, work) = repo_with_remote();
+        // Advance the remote, then detach onto an untracked branch that is
+        // one commit behind it.
+        git(&work, &["commit", "--allow-empty", "-m", "newer"]);
+        git(&work, &["push", "origin", "master"]);
+        git(&work, &["checkout", "-b", "local-fix", "HEAD~1"]);
+        git(&work, &["fetch", "-q"]);
+
+        let compare_ref = upstream_compare_ref(&work).expect("a ref must resolve");
+        let out = ProcessCommand::new("git")
+            .args(["rev-list", "--count", &format!("HEAD..{compare_ref}")])
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "rev-list must accept the resolved ref"
+        );
+        let behind: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert_eq!(behind, 1, "the untracked branch is one commit behind");
+    }
+
+    /// With no upstream and no remote at all there is genuinely nothing to
+    /// compare against, and `None` must still mean "cannot determine" rather
+    /// than being reported as up to date.
+    #[test]
+    fn a_repo_with_no_remote_resolves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("solo");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-b", "master"]);
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["commit", "--allow-empty", "-m", "solo"]);
+
+        assert_eq!(upstream_compare_ref(&work), None);
     }
 }

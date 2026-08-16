@@ -386,7 +386,19 @@ fn spawn_background_update_check(args: &Args) {
 
             let start = std::time::Instant::now();
             Bus::global().publish(BusEvent::UpdateStatus(UpdateStatus::Checking));
-            if let Some(update_available) = hot_exec::check_for_updates()
+            // `None` means the check could not be performed, which is not the
+            // same as being current. Collapsing the two reported a confident
+            // "up to date" for a checkout that was hundreds of commits behind,
+            // with nothing in the UI or the logs to reveal it (issue #912).
+            let update_check = hot_exec::check_for_updates();
+            if update_check.is_none() {
+                logging::warn(
+                    "Update check skipped: could not compare against an upstream ref. \
+                     Set one with `git branch --set-upstream-to origin/master`, or fetch \
+                     the remote, to restore update checks.",
+                );
+            }
+            if let Some(update_available) = update_check
                 && update_available
             {
                 // A checkout with local commits can never fast-forward, so the
