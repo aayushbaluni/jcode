@@ -109,6 +109,9 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     let mut chars = command.chars().peekable();
     let mut pending_redirect = false;
     let mut pending_any_redirect = false;
+    // Delimiters of heredocs opened on the line being tokenized. Their bodies
+    // are consumed when the line ends, so the rest of the line stays visible.
+    let mut pending_heredocs: Vec<String> = Vec::new();
 
     macro_rules! flush {
         () => {
@@ -171,6 +174,14 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 let mut op = Token::word(c.to_string());
                 op.is_operator = true;
                 tokens.push(op);
+                // The line is over, so any heredocs opened on it now consume
+                // their bodies. The separator above is already emitted, so the
+                // command after the terminator still starts its own segment.
+                if c == '\n' {
+                    for delimiter in pending_heredocs.drain(..) {
+                        skip_heredoc_body(&mut chars, &delimiter);
+                    }
+                }
             }
             '&' | '|' => {
                 flush!();
@@ -239,13 +250,15 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     // A heredoc body is data written to a descriptor, never
                     // commands that run, so classifying it produces pure
                     // false positives (#922).
-                    skip_heredoc(&mut chars);
-                    // The body consumed the newline that ended this command,
-                    // so re-emit one. Otherwise the next command merges into
-                    // this segment and is never classified.
-                    let mut op = Token::word("\n");
-                    op.is_operator = true;
-                    tokens.push(op);
+                    // The body starts after the *line* ends, not after the
+                    // operator, so only the delimiter is consumed here and the
+                    // rest of the line keeps tokenizing normally. Anything
+                    // sharing the line stays visible to the assessor:
+                    // `cat <<EOF > /etc/passwd` still redirects, and
+                    // `cat <<EOF; rm -rf ~` still chains.
+                    if let Some(delimiter) = read_heredoc_delimiter(&mut chars) {
+                        pending_heredocs.push(delimiter);
+                    }
                     continue;
                 }
                 pending_any_redirect = true;
@@ -274,13 +287,17 @@ fn skip_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// Consume a heredoc: its delimiter and its entire body.
+/// Consume a heredoc's delimiter, returning it so the body can be skipped when
+/// the line ends.
 ///
-/// The body is data written to a file descriptor, never commands that execute,
-/// so classifying its text produces pure false positives. Writing a cleanup
-/// script that contains an `rm` line is an ordinary task the gate otherwise
-/// blocks outright (#922).
-fn skip_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+/// Only the delimiter is consumed here. The body does not begin until after the
+/// current *line*, so consuming further would swallow anything else on that
+/// line -- `cat <<EOF > /etc/passwd` redirects and `cat <<EOF; rm -rf ~` chains,
+/// and both must stay visible to the assessor.
+///
+/// Returns `None` when no delimiter follows, which is a malformed heredoc that
+/// opens no body.
+fn read_heredoc_delimiter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
     while matches!(chars.peek(), Some(' ') | Some('\t') | Some('-')) {
         chars.next();
     }
@@ -297,16 +314,21 @@ fn skip_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         delimiter.push(c);
     }
     if delimiter.is_empty() {
-        return;
+        return None;
     }
-    // Skip the rest of the current line, then the body up to the terminator
-    // line. An unterminated heredoc consumes the remaining input, which matches
-    // how a shell reads it.
-    for c in chars.by_ref() {
-        if c == '\n' {
-            break;
-        }
-    }
+    Some(delimiter)
+}
+
+/// Consume a heredoc body up to its terminator line.
+///
+/// The body is data written to a file descriptor, never commands that execute,
+/// so classifying its text produces pure false positives. Writing a cleanup
+/// script that contains an `rm` line is an ordinary task the gate otherwise
+/// blocks outright (#922).
+///
+/// An unterminated heredoc consumes the remaining input, which matches how a
+/// shell reads it.
+fn skip_heredoc_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, delimiter: &str) {
     let mut line = String::new();
     loop {
         match chars.next() {

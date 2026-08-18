@@ -570,3 +570,23 @@ fn issue_922_unterminated_heredocs_do_not_hang_or_panic() {
         let _ = assess(command, &ctx());
     }
 }
+
+// The heredoc body starts after the *line* ends, not after the operator, so
+// anything else on the delimiter line is still a live command. `<<EOF` binds
+// stdin while `>` redirects stdout, and `;` chains: both of these are ordinary
+// shell and both must still be assessed (reported by @ankit1324 reviewing #922).
+#[test]
+fn issue_922_redirect_on_the_heredoc_line_is_still_caught() {
+    assert_eq!(
+        level("cat <<EOF > /etc/passwd\nhello\nEOF"),
+        RiskLevel::Catastrophic
+    );
+}
+
+#[test]
+fn issue_922_command_chained_on_the_heredoc_line_is_still_caught() {
+    assert_eq!(
+        level("cat <<EOF; rm -rf ~\nhello\nEOF"),
+        RiskLevel::Catastrophic
+    );
+}
